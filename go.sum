@@ -1,0 +1,6 @@
+github.com/mojura/backend v0.2.1 h1:IvyZeWcAAu8TZ1u3cB5+9WtA0NbWbAsf5iymuDQ8LBs=
+github.com/mojura/backend v0.2.1/go.mod h1:JasOEo8h+g7kp7qybW3K3F7qtcITeknVo27tSOibD6c=
+github.com/mojura/enkodo v1.0.0 h1:OUzr+WtZSQ+SfH7oobsqN4eJ7XbWLcV7KqjOO6NKoJk=
+github.com/mojura/enkodo v1.0.0/go.mod h1:C7QYEVX+seeck7X3/QgrrcRUOu3seuZ1ptF61q6vojk=
+github.com/mojura/kura v1.1.0 h1:PSu3dmO/JdmDdSTgF4p5UlvBuBHzDjJotKUamfVN9/U=
+github.com/mojura/kura v1.1.0/go.mod h1:pPMM6irWoz6CLNiFe6xivrbMA0qxVlQ2mVzFLE5SZeI=
