@@ -2,6 +2,7 @@ package kura
 
 import (
 	"bytes"
+	"sort"
 
 	kdb "github.com/mojura/kura"
 )
@@ -16,35 +17,44 @@ const (
 
 // Cursor implements backend.Cursor over a Bucket's entries and child buckets.
 type Cursor struct {
-	data *kdb.TxBucket
-	meta *kdb.TxBucket
+	b *kdb.TxBucket
 
-	stream streamPair
+	cur      *kdb.Cursor
+	entryKey []byte
+	entryVal []byte
+	hasEntry bool
+
+	children [][]byte
+	childIdx int
+
 	curKey []byte
 	dir    cursorDir
 }
 
 // First moves the cursor to the first item in the bucket and returns its key and value.
 func (c *Cursor) First() (key, value []byte) {
-	c.reset()
-	if err := c.stream.open(c.data, c.meta); err != nil {
+	if !c.initPosition() {
 		return nil, nil
 	}
 
 	c.dir = dirForward
+	c.childIdx = 0
 	return c.advanceNext()
 }
 
 // Seek moves the cursor to the first item with key >= seekTo and returns its key and value.
 func (c *Cursor) Seek(seekTo []byte) (key, value []byte) {
-	c.reset()
-	if err := c.stream.open(c.data, c.meta); err != nil {
+	if !c.initPosition() {
 		return nil, nil
 	}
 
-	c.stream.seek(seekTo)
 	c.dir = dirForward
-	return c.pickStream(-1)
+	c.stepEntry(func(cur *kdb.Cursor) bool { return cur.Seek(seekTo) })
+	c.childIdx = sort.Search(len(c.children), func(i int) bool {
+		return bytes.Compare(c.children[i], seekTo) >= 0
+	})
+
+	return c.pick(-1)
 }
 
 // Next moves the cursor to the next item and returns its key and value.
@@ -58,9 +68,13 @@ func (c *Cursor) Next() (key, value []byte) {
 			return nil, nil
 		}
 
-		c.reverseToForward(c.curKey)
 		c.dir = dirForward
-		return c.pickStream(-1)
+		if len(c.children) == 0 {
+			return c.advanceNext()
+		}
+
+		c.reverseToForward(c.curKey)
+		return c.pick(-1)
 
 	default:
 		if c.curKey == nil {
@@ -73,14 +87,14 @@ func (c *Cursor) Next() (key, value []byte) {
 
 // Last moves the cursor to the last item in the bucket and returns its key and value.
 func (c *Cursor) Last() (key, value []byte) {
-	c.reset()
-	if err := c.stream.open(c.data, c.meta); err != nil {
+	if !c.initPosition() {
 		return nil, nil
 	}
 
-	c.stream.last()
 	c.dir = dirBackward
-	return c.pickStream(1)
+	c.stepEntry((*kdb.Cursor).Last)
+	c.childIdx = len(c.children) - 1
+	return c.pick(1)
 }
 
 // Prev moves the cursor to the previous item and returns its key and value.
@@ -94,9 +108,13 @@ func (c *Cursor) Prev() (key, value []byte) {
 			return nil, nil
 		}
 
-		c.reverseToBackward(c.curKey)
 		c.dir = dirBackward
-		return c.pickStream(1)
+		if len(c.children) == 0 {
+			return c.advancePrev()
+		}
+
+		c.reverseToBackward(c.curKey)
+		return c.pick(1)
 
 	default:
 		if c.curKey == nil {
@@ -107,77 +125,164 @@ func (c *Cursor) Prev() (key, value []byte) {
 	}
 }
 
+func (c *Cursor) initPosition() (ok bool) {
+	c.reset()
+
+	var err error
+	if c.children, err = collectSortedChildBuckets(c.b); err != nil {
+		return false
+	}
+
+	if c.cur, err = c.b.Scan(nil, nil); err != nil {
+		return false
+	}
+
+	return true
+}
+
 func (c *Cursor) reset() {
-	c.stream.close()
+	c.closeCur()
+	c.children = nil
+	c.childIdx = 0
 	c.curKey = nil
 	c.dir = dirNone
 }
 
-func (c *Cursor) advanceNext() (key, value []byte) {
-	var ok bool
-	if key, value, ok = c.stream.next(); !ok {
-		c.curKey = nil
-		return nil, nil
+func (c *Cursor) closeCur() {
+	if c.cur != nil {
+		_ = c.cur.Close()
+		c.cur = nil
 	}
 
-	c.curKey = key
-	return key, value
+	c.entryKey = nil
+	c.entryVal = nil
+	c.hasEntry = false
+}
+
+func (c *Cursor) stepEntry(fn func(*kdb.Cursor) bool) {
+	if c.cur == nil {
+		return
+	}
+
+	switch fn(c.cur) {
+	case true:
+		c.entryKey = c.cur.Key()
+		c.entryVal = c.cur.Value()
+		c.hasEntry = true
+	default:
+		c.closeCur()
+	}
+}
+
+func (c *Cursor) advanceNext() (key, value []byte) {
+	if len(c.children) == 0 {
+		c.stepEntry((*kdb.Cursor).Next)
+		if !c.hasEntry {
+			c.curKey = nil
+			return nil, nil
+		}
+
+		c.hasEntry = false
+		c.curKey = c.entryKey
+		return c.entryKey, c.entryVal
+	}
+
+	if !c.hasEntry {
+		c.stepEntry((*kdb.Cursor).Next)
+	}
+
+	return c.pick(-1)
 }
 
 func (c *Cursor) advancePrev() (key, value []byte) {
-	var ok bool
-	if key, value, ok = c.stream.prev(); !ok {
-		c.curKey = nil
-		return nil, nil
+	if len(c.children) == 0 {
+		c.stepEntry((*kdb.Cursor).Prev)
+		if !c.hasEntry {
+			c.curKey = nil
+			return nil, nil
+		}
+
+		c.hasEntry = false
+		c.curKey = c.entryKey
+		return c.entryKey, c.entryVal
 	}
 
-	c.curKey = key
-	return key, value
+	if !c.hasEntry {
+		c.stepEntry((*kdb.Cursor).Prev)
+	}
+
+	return c.pick(1)
 }
 
-func (c *Cursor) pickStream(wantSign int) (key, value []byte) {
-	var ok bool
-	if key, value, ok = c.stream.pick(wantSign); !ok {
+func (c *Cursor) pick(wantSign int) (key, value []byte) {
+	var (
+		hasChild = c.childIdx >= 0 && c.childIdx < len(c.children)
+		step     = -wantSign
+	)
+
+	switch {
+	case !c.hasEntry && !hasChild:
 		c.curKey = nil
 		return nil, nil
-	}
 
-	c.curKey = key
-	return key, value
+	case !hasChild:
+		c.hasEntry = false
+		c.curKey = c.entryKey
+		return c.entryKey, c.entryVal
+
+	case !c.hasEntry:
+		key = c.children[c.childIdx]
+		c.childIdx += step
+		c.curKey = key
+		return key, nil
+
+	default:
+		switch bytes.Compare(c.entryKey, c.children[c.childIdx]) {
+		case wantSign:
+			c.hasEntry = false
+			c.curKey = c.entryKey
+			return c.entryKey, c.entryVal
+		case -wantSign:
+			key = c.children[c.childIdx]
+			c.childIdx += step
+			c.curKey = key
+			return key, nil
+		default:
+			c.hasEntry = false
+			c.childIdx += step
+			c.curKey = c.entryKey
+			return c.entryKey, c.entryVal
+		}
+	}
 }
 
 func (c *Cursor) reverseToForward(target []byte) {
-	c.stream.close()
-
-	if cur, k, v, ok := seekAfter(c.data, target); ok {
-		c.stream.dataCur = cur
-		c.stream.dataKey = k
-		c.stream.dataVal = v
-		c.stream.dataValid = true
+	c.closeCur()
+	if cur, k, v, ok := seekAfter(c.b, target); ok {
+		c.cur = cur
+		c.entryKey = k
+		c.entryVal = v
+		c.hasEntry = true
 	}
 
-	if cur, k, _, ok := seekAfter(c.meta, target); ok {
-		c.stream.metaCur = cur
-		c.stream.metaKey = k
-		c.stream.metaValid = true
-	}
+	c.childIdx = sort.Search(len(c.children), func(i int) bool {
+		return bytes.Compare(c.children[i], target) > 0
+	})
 }
 
 func (c *Cursor) reverseToBackward(target []byte) {
-	c.stream.close()
-
-	if cur, k, v, ok := seekBefore(c.data, target); ok {
-		c.stream.dataCur = cur
-		c.stream.dataKey = k
-		c.stream.dataVal = v
-		c.stream.dataValid = true
+	c.closeCur()
+	if cur, k, v, ok := seekBefore(c.b, target); ok {
+		c.cur = cur
+		c.entryKey = k
+		c.entryVal = v
+		c.hasEntry = true
 	}
 
-	if cur, k, _, ok := seekBefore(c.meta, target); ok {
-		c.stream.metaCur = cur
-		c.stream.metaKey = k
-		c.stream.metaValid = true
-	}
+	i := sort.Search(len(c.children), func(i int) bool {
+		return bytes.Compare(c.children[i], target) >= 0
+	})
+	c.childIdx = i - 1
 }
 
 func seekAfter(bkt *kdb.TxBucket, target []byte) (cur *kdb.Cursor, key, val []byte, ok bool) {

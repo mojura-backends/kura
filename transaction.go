@@ -10,17 +10,31 @@ type Transaction struct {
 	tx *kdb.Tx
 }
 
-// GetBucket returns the top-level bucket for key, or nil if it does not exist.
+// GetBucket returns the top-level bucket for key.
 func (t *Transaction) GetBucket(key []byte) (bkt backend.Bucket) {
-	return getBucket(t.tx, t.tx.Bucket(dataNamespace), t.tx.Bucket(metaNamespace), key)
+	return &Bucket{
+		tx: t.tx,
+		b:  t.tx.Bucket(string(key)),
+	}
 }
 
-// GetOrCreateBucket returns the top-level bucket for key, creating it if absent.
+// GetOrCreateBucket returns the top-level bucket for key.
 func (t *Transaction) GetOrCreateBucket(key []byte) (bkt backend.Bucket, err error) {
-	return getOrCreateBucket(t.tx, t.tx.Bucket(dataNamespace), t.tx.Bucket(metaNamespace), key)
+	if !t.tx.Writable() {
+		return nil, kdb.ErrTxNotWritable
+	}
+
+	return &Bucket{
+		tx: t.tx,
+		b:  t.tx.Bucket(string(key)),
+	}, nil
 }
 
-// DeleteBucket removes the top-level bucket for key and all of its entries and child buckets.
+// DeleteBucket removes all entries and child buckets under key.
 func (t *Transaction) DeleteBucket(key []byte) (err error) {
-	return deleteBucket(t.tx, t.tx.Bucket(dataNamespace), t.tx.Bucket(metaNamespace), key)
+	if !t.tx.Writable() {
+		return kdb.ErrTxNotWritable
+	}
+
+	return deleteBucket(t.tx.Bucket(string(key)))
 }
