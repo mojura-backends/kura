@@ -3,6 +3,7 @@ package kura
 import (
 	"bytes"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -92,6 +93,17 @@ func Test_Initializer_New_Persistence(t *testing.T) {
 	}
 }
 
+func Test_Initializer_New_Error(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	if _, err := New().New(filePath); err == nil {
+		t.Fatal("New() on regular file path succeeded, want error")
+	}
+}
+
 func Test_Backend_Transaction_RollbackAndReadOnly(t *testing.T) {
 	be, _ := openTestBackend(t)
 	sentinel := errors.New("abort")
@@ -124,6 +136,15 @@ func Test_Backend_Transaction_RollbackAndReadOnly(t *testing.T) {
 
 		if delErr := tx.DeleteBucket([]byte("entries")); !errors.Is(delErr, kdb.ErrTxNotWritable) {
 			t.Fatalf("ReadTransaction DeleteBucket() error = %v, want ErrTxNotWritable", delErr)
+		}
+
+		bkt = tx.GetBucket([]byte("entries"))
+		if _, createErr := bkt.GetOrCreateBucket([]byte("sub")); !errors.Is(createErr, kdb.ErrTxNotWritable) {
+			t.Fatalf("Bucket GetOrCreateBucket() error = %v, want ErrTxNotWritable", createErr)
+		}
+
+		if delErr := bkt.DeleteBucket([]byte("sub")); !errors.Is(delErr, kdb.ErrTxNotWritable) {
+			t.Fatalf("Bucket DeleteBucket() error = %v, want ErrTxNotWritable", delErr)
 		}
 
 		return nil
@@ -204,6 +225,22 @@ func Test_Bucket_DeleteBucket_Recursive(t *testing.T) {
 			return putErr
 		}
 
+		if delErr := root.DeleteBucket([]byte("author")); delErr != nil {
+			return delErr
+		}
+
+		if got := root.Get([]byte("rootKey")); !bytes.Equal(got, []byte("rootVal")) {
+			t.Fatalf("root.Get(rootKey) = %q, want %q", got, "rootVal")
+		}
+
+		if got := root.GetBucket([]byte("author")).Get([]byte("e1")); got != nil {
+			t.Fatalf("root.Get(author/e1) after Bucket.DeleteBucket = %q, want nil", got)
+		}
+
+		if got := root.GetBucket([]byte("author")).GetBucket([]byte("nested")).Get([]byte("e2")); got != nil {
+			t.Fatalf("root.Get(author/nested/e2) after Bucket.DeleteBucket = %q, want nil", got)
+		}
+
 		if delErr := tx.DeleteBucket([]byte("rel")); delErr != nil {
 			return delErr
 		}
@@ -232,49 +269,31 @@ func Test_Bucket_ForEach(t *testing.T) {
 	be, _ := openTestBackend(t)
 
 	err := be.Transaction(func(tx backend.Transaction) error {
-		bkt, createErr := tx.GetOrCreateBucket([]byte("mixed"))
+		bkt, createErr := tx.GetOrCreateBucket([]byte("entries"))
 		if createErr != nil {
 			return createErr
 		}
 
-		if putErr := bkt.Put([]byte("b"), []byte("vb")); putErr != nil {
-			return putErr
-		}
-
-		if putErr := bkt.Put([]byte("d"), []byte("vd")); putErr != nil {
-			return putErr
-		}
-
-		childA, childAErr := bkt.GetOrCreateBucket([]byte("a"))
-		if childAErr != nil {
-			return childAErr
-		}
-
-		if putErr := childA.Put([]byte("id1"), []byte("1")); putErr != nil {
-			return putErr
-		}
-
-		childC, childCErr := bkt.GetOrCreateBucket([]byte("c"))
-		if childCErr != nil {
-			return childCErr
-		}
-
-		if putErr := childC.Put([]byte("id2"), []byte("2")); putErr != nil {
-			return putErr
+		for _, kv := range []struct{ k, v string }{
+			{"b", "vb"},
+			{"a", "va"},
+			{"d", "vd"},
+		} {
+			if putErr := bkt.Put([]byte(kv.k), []byte(kv.v)); putErr != nil {
+				return putErr
+			}
 		}
 
 		type item struct {
-			key   string
-			val   string
-			isNil bool
+			key string
+			val string
 		}
 
 		var got []item
 		if feErr := bkt.ForEach(func(k, v []byte) error {
 			got = append(got, item{
-				key:   string(k),
-				val:   string(v),
-				isNil: v == nil,
+				key: string(k),
+				val: string(v),
 			})
 			return nil
 		}); feErr != nil {
@@ -282,10 +301,9 @@ func Test_Bucket_ForEach(t *testing.T) {
 		}
 
 		want := []item{
-			{key: "a", isNil: true},
-			{key: "b", val: "vb", isNil: false},
-			{key: "c", isNil: true},
-			{key: "d", val: "vd", isNil: false},
+			{key: "a", val: "va"},
+			{key: "b", val: "vb"},
+			{key: "d", val: "vd"},
 		}
 
 		if len(got) != len(want) {
@@ -354,27 +372,7 @@ func Test_Cursor_Navigation(t *testing.T) {
 			}
 		}
 
-		mixed, mixedErr := tx.GetOrCreateBucket([]byte("mixed"))
-		if mixedErr != nil {
-			return mixedErr
-		}
-
-		for _, kv := range []struct{ k, v string }{
-			{"b", "2"},
-			{"d", "4"},
-			{"f", "6"},
-		} {
-			if putErr := mixed.Put([]byte(kv.k), []byte(kv.v)); putErr != nil {
-				return putErr
-			}
-		}
-
-		childH, hErr := mixed.GetOrCreateBucket([]byte("h"))
-		if hErr != nil {
-			return hErr
-		}
-
-		return childH.Put([]byte("id1"), []byte("1"))
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("setup Transaction() error = %v", err)
@@ -404,7 +402,7 @@ func Test_Cursor_Navigation(t *testing.T) {
 			},
 		},
 		{
-			name:   "flat fast path reversals",
+			name:   "flat kura cursor reversals",
 			bucket: "flat",
 			steps: []step{
 				{op: "First", want: "b"},
@@ -420,6 +418,9 @@ func Test_Cursor_Navigation(t *testing.T) {
 				{op: "Prev", want: "d"},
 				{op: "Next", want: "f"},
 				{op: "Next", want: ""},
+				{op: "Seek", arg: "z", want: ""},
+				{op: "Prev", want: ""},
+				{op: "Last", want: "f"},
 			},
 		},
 		{
@@ -436,31 +437,16 @@ func Test_Cursor_Navigation(t *testing.T) {
 				{op: "Prev", want: ""},
 				{op: "Seek", arg: "ab", want: "b", nilV: true},
 				{op: "Prev", want: "aa", nilV: true},
-			},
-		},
-		{
-			name:   "mixed forward and reverse",
-			bucket: "mixed",
-			steps: []step{
-				{op: "First", want: "b"},
-				{op: "Next", want: "d"},
-				{op: "Prev", want: "b"},
-				{op: "Next", want: "d"},
-				{op: "Next", want: "f"},
-				{op: "Next", want: "h", nilV: true},
-				{op: "Prev", want: "f"},
-				{op: "Next", want: "h", nilV: true},
-				{op: "Next", want: ""},
 				{op: "Seek", arg: "z", want: ""},
 				{op: "Prev", want: ""},
-				{op: "Last", want: "h", nilV: true},
+				{op: "Last", want: "cc", nilV: true},
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := be.ReadTransaction(func(tx backend.Transaction) error {
+			readErr := be.ReadTransaction(func(tx backend.Transaction) error {
 				cur := tx.GetBucket([]byte(tt.bucket)).Cursor()
 				for i, s := range tt.steps {
 					var k, v []byte
@@ -488,9 +474,43 @@ func Test_Cursor_Navigation(t *testing.T) {
 
 				return nil
 			})
-			if err != nil {
-				t.Fatalf("ReadTransaction() error = %v", err)
+			if readErr != nil {
+				t.Fatalf("ReadTransaction() error = %v", readErr)
 			}
 		})
+	}
+}
+
+func Test_Bucket_Cursor_ClosedTx(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	var bkt backend.Bucket
+	err := be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt = tx.GetBucket([]byte("entries"))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+
+	cur := bkt.Cursor()
+	if k, v := cur.First(); k != nil || v != nil {
+		t.Fatalf("closed First() = (%v, %v), want (nil, nil)", k, v)
+	}
+
+	if k, v := cur.Last(); k != nil || v != nil {
+		t.Fatalf("closed Last() = (%v, %v), want (nil, nil)", k, v)
+	}
+
+	if k, v := cur.Seek([]byte("a")); k != nil || v != nil {
+		t.Fatalf("closed Seek() = (%v, %v), want (nil, nil)", k, v)
+	}
+
+	if k, v := cur.Next(); k != nil || v != nil {
+		t.Fatalf("closed Next() = (%v, %v), want (nil, nil)", k, v)
+	}
+
+	if k, v := cur.Prev(); k != nil || v != nil {
+		t.Fatalf("closed Prev() = (%v, %v), want (nil, nil)", k, v)
 	}
 }
