@@ -1,8 +1,6 @@
 package kura
 
 import (
-	"bytes"
-
 	"github.com/mojura/backend"
 	kdb "github.com/mojura/kura"
 )
@@ -33,9 +31,22 @@ func (b *Bucket) Delete(key []byte) (err error) {
 	return b.b.Delete(key)
 }
 
-// Cursor returns a bidirectional cursor over the bucket's entries and child buckets.
+// Cursor returns a bidirectional cursor over the bucket's entries or child buckets.
 func (b *Bucket) Cursor() (cur backend.Cursor) {
-	return &Cursor{b: b.b}
+	if children, err := collectSortedChildBuckets(b.b); err == nil && len(children) > 0 {
+		return newChildCursor(children)
+	}
+
+	var (
+		c   *kdb.Cursor
+		err error
+	)
+
+	if c, err = b.b.Scan(nil, nil); err != nil {
+		return newChildCursor(nil)
+	}
+
+	return c
 }
 
 // GetBucket returns the child bucket for key.
@@ -60,60 +71,10 @@ func (b *Bucket) GetOrCreateBucket(key []byte) (bkt backend.Bucket, err error) {
 
 // DeleteBucket removes all entries and nested buckets under the child bucket key.
 func (b *Bucket) DeleteBucket(key []byte) (err error) {
-	if !b.tx.Writable() {
-		return kdb.ErrTxNotWritable
-	}
-
-	return deleteBucket(b.b.Bucket(string(key)))
+	return b.b.DeleteBucket(string(key))
 }
 
-// ForEach invokes fn for each entry and non-empty child bucket in sorted key order.
-// Child buckets are passed with a nil value.
+// ForEach invokes fn for each direct entry in the bucket in ascending key order.
 func (b *Bucket) ForEach(fn func(key, value []byte) error) (err error) {
-	var (
-		cur      *kdb.Cursor
-		children [][]byte
-	)
-
-	if children, err = collectSortedChildBuckets(b.b); err != nil {
-		return err
-	}
-
-	if cur, err = b.b.Scan(nil, nil); err != nil {
-		return err
-	}
-
-	defer func() {
-		_ = cur.Close()
-	}()
-
-	var childIdx int
-	for cur.Next() {
-		k, v := cur.Key(), cur.Value()
-		for childIdx < len(children) && bytes.Compare(children[childIdx], k) < 0 {
-			if err = fn(children[childIdx], nil); err != nil {
-				return err
-			}
-
-			childIdx++
-		}
-
-		if err = fn(k, v); err != nil {
-			return err
-		}
-	}
-
-	if err = cur.Err(); err != nil {
-		return err
-	}
-
-	for childIdx < len(children) {
-		if err = fn(children[childIdx], nil); err != nil {
-			return err
-		}
-
-		childIdx++
-	}
-
-	return nil
+	return b.b.ForEach(fn)
 }

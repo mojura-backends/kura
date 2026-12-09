@@ -32,9 +32,5 @@ func (t *Transaction) GetOrCreateBucket(key []byte) (bkt backend.Bucket, err err
 
 // DeleteBucket removes all entries and child buckets under key.
 func (t *Transaction) DeleteBucket(key []byte) (err error) {
-	if !t.tx.Writable() {
-		return kdb.ErrTxNotWritable
-	}
-
-	return deleteBucket(t.tx.Bucket(string(key)))
+	return t.tx.DeleteBucket(string(key))
 }
