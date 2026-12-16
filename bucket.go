@@ -33,17 +33,27 @@ func (b *Bucket) Delete(key []byte) (err error) {
 
 // Cursor returns a bidirectional cursor over the bucket's entries or child buckets.
 func (b *Bucket) Cursor() (cur backend.Cursor) {
-	if children, err := collectSortedChildBuckets(b.b); err == nil && len(children) > 0 {
-		return newChildCursor(children)
-	}
-
 	var (
-		c   *kdb.Cursor
+		has bool
 		err error
 	)
 
+	if has, err = b.b.HasBuckets(); err != nil {
+		return emptyCursor{}
+	}
+
+	if has {
+		var bc *kdb.BucketCursor
+		if bc, err = b.b.BucketCursor(); err != nil {
+			return emptyCursor{}
+		}
+
+		return bc
+	}
+
+	var c *kdb.Cursor
 	if c, err = b.b.Scan(nil, nil); err != nil {
-		return newChildCursor(nil)
+		return emptyCursor{}
 	}
 
 	return c
