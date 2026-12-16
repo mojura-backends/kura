@@ -48,7 +48,7 @@ func (b *Bucket) Cursor() (cur backend.Cursor) {
 			return emptyCursor{}
 		}
 
-		return bc
+		return bucketCursor{c: bc}
 	}
 
 	var c *kdb.Cursor
