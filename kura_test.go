@@ -756,6 +756,134 @@ func Test_Backend_Compact(t *testing.T) {
 	}
 }
 
+func Test_Bucket_Cursor_NonAliasingKeys(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	err := be.Transaction(func(tx backend.Transaction) error {
+		rel, createErr := tx.GetOrCreateBucket([]byte("rel"))
+		if createErr != nil {
+			return createErr
+		}
+
+		for _, name := range []string{"user_1", "user_2", "user_3", "user_4"} {
+			child, cErr := rel.GetOrCreateBucket([]byte(name))
+			if cErr != nil {
+				return cErr
+			}
+
+			if putErr := child.Put([]byte("id1"), []byte("1")); putErr != nil {
+				return putErr
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		cur := tx.GetBucket([]byte("rel")).Cursor()
+
+		firstKey, _ := cur.First()
+		nextKey, _ := cur.Next()
+		seekKey, _ := cur.Seek([]byte("user_3"))
+		lastKey, _ := cur.Last()
+		prevKey, _ := cur.Prev()
+
+		if string(firstKey) != "user_1" {
+			t.Fatalf("firstKey mutated to %q, want %q", firstKey, "user_1")
+		}
+
+		if string(nextKey) != "user_2" {
+			t.Fatalf("nextKey mutated to %q, want %q", nextKey, "user_2")
+		}
+
+		if string(seekKey) != "user_3" {
+			t.Fatalf("seekKey mutated to %q, want %q", seekKey, "user_3")
+		}
+
+		if string(lastKey) != "user_4" {
+			t.Fatalf("lastKey mutated to %q, want %q", lastKey, "user_4")
+		}
+
+		if string(prevKey) != "user_3" {
+			t.Fatalf("prevKey mutated to %q, want %q", prevKey, "user_3")
+		}
+
+		// Mutating a returned key must not affect subsequent cursor operations.
+		firstKey[0] = 'X'
+		if k, _ := cur.First(); string(k) != "user_1" {
+			t.Fatalf("First() after caller mutation = %q, want %q", k, "user_1")
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+}
+
+func Test_Bucket_Cursor_MixedEntriesAndChildBuckets(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	err := be.Transaction(func(tx backend.Transaction) error {
+		mixed, createErr := tx.GetOrCreateBucket([]byte("mixed"))
+		if createErr != nil {
+			return createErr
+		}
+
+		if putErr := mixed.Put([]byte("direct_a"), []byte("va")); putErr != nil {
+			return putErr
+		}
+
+		child, cErr := mixed.GetOrCreateBucket([]byte("child_1"))
+		if cErr != nil {
+			return cErr
+		}
+
+		return child.Put([]byte("k"), []byte("v"))
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	// When both direct entries and child buckets exist, Cursor() iterates child buckets.
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		cur := tx.GetBucket([]byte("mixed")).Cursor()
+		if k, v := cur.First(); string(k) != "child_1" || v != nil {
+			t.Fatalf("mixed Cursor().First() = (%q, %v), want (\"child_1\", nil)", k, v)
+		}
+
+		if k, v := cur.Next(); k != nil || v != nil {
+			t.Fatalf("mixed Cursor().Next() = (%q, %v), want (nil, nil)", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+
+	// After deleting the child bucket, Cursor() falls back to direct entries.
+	err = be.Transaction(func(tx backend.Transaction) error {
+		mixed := tx.GetBucket([]byte("mixed"))
+		if delErr := mixed.DeleteBucket([]byte("child_1")); delErr != nil {
+			return delErr
+		}
+
+		cur := mixed.Cursor()
+		if k, v := cur.First(); string(k) != "direct_a" || string(v) != "va" {
+			t.Fatalf("after DeleteBucket Cursor().First() = (%q, %q), want (\"direct_a\", \"va\")", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Transaction() error = %v", err)
+	}
+}
+
 func Benchmark_Bucket_Cursor_Seek_8192(b *testing.B) {
 	const childCount = 8192
 
