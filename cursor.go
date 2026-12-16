@@ -2,75 +2,70 @@ package kura
 
 import (
 	"bytes"
-	"sort"
+
+	kdb "github.com/mojura/kura"
 )
 
-func newChildCursor(children [][]byte) (out *childCursor) {
-	var c childCursor
-	c.children = children
-	c.idx = -1
-	return &c
-}
-
-type childCursor struct {
-	children [][]byte
-	idx      int
+// bucketCursor wraps kura.BucketCursor and clones returned child bucket names
+// so callers holding a key across subsequent cursor movements do not observe
+// in-place buffer reuse (matching BoltDB cursor slice semantics).
+type bucketCursor struct {
+	c *kdb.BucketCursor
 }
 
 // First moves the cursor to the first child bucket name.
-func (c *childCursor) First() (key, value []byte) {
-	if len(c.children) == 0 {
-		c.idx = -1
-		return nil, nil
-	}
-
-	c.idx = 0
-	return c.children[0], nil
+func (b bucketCursor) First() (key, value []byte) {
+	key, value = b.c.First()
+	return bytes.Clone(key), value
 }
 
 // Seek moves the cursor to the first child bucket name >= seekTo.
-func (c *childCursor) Seek(seekTo []byte) (key, value []byte) {
-	idx := sort.Search(len(c.children), func(i int) bool {
-		return bytes.Compare(c.children[i], seekTo) >= 0
-	})
-	if idx >= len(c.children) {
-		c.idx = len(c.children)
-		return nil, nil
-	}
-
-	c.idx = idx
-	return c.children[idx], nil
+func (b bucketCursor) Seek(seekTo []byte) (key, value []byte) {
+	key, value = b.c.Seek(seekTo)
+	return bytes.Clone(key), value
 }
 
 // Next moves the cursor to the next child bucket name.
-func (c *childCursor) Next() (key, value []byte) {
-	if c.idx+1 >= len(c.children) {
-		c.idx = len(c.children)
-		return nil, nil
-	}
-
-	c.idx++
-	return c.children[c.idx], nil
+func (b bucketCursor) Next() (key, value []byte) {
+	key, value = b.c.Next()
+	return bytes.Clone(key), value
 }
 
 // Prev moves the cursor to the previous child bucket name.
-func (c *childCursor) Prev() (key, value []byte) {
-	if c.idx <= 0 || c.idx >= len(c.children) {
-		c.idx = -1
-		return nil, nil
-	}
-
-	c.idx--
-	return c.children[c.idx], nil
+func (b bucketCursor) Prev() (key, value []byte) {
+	key, value = b.c.Prev()
+	return bytes.Clone(key), value
 }
 
 // Last moves the cursor to the last child bucket name.
-func (c *childCursor) Last() (key, value []byte) {
-	if len(c.children) == 0 {
-		c.idx = -1
-		return nil, nil
-	}
+func (b bucketCursor) Last() (key, value []byte) {
+	key, value = b.c.Last()
+	return bytes.Clone(key), value
+}
 
-	c.idx = len(c.children) - 1
-	return c.children[c.idx], nil
+type emptyCursor struct{}
+
+// First returns (nil, nil) for an empty cursor.
+func (emptyCursor) First() (key, value []byte) {
+	return nil, nil
+}
+
+// Seek returns (nil, nil) for an empty cursor.
+func (emptyCursor) Seek([]byte) (key, value []byte) {
+	return nil, nil
+}
+
+// Next returns (nil, nil) for an empty cursor.
+func (emptyCursor) Next() (key, value []byte) {
+	return nil, nil
+}
+
+// Prev returns (nil, nil) for an empty cursor.
+func (emptyCursor) Prev() (key, value []byte) {
+	return nil, nil
+}
+
+// Last returns (nil, nil) for an empty cursor.
+func (emptyCursor) Last() (key, value []byte) {
+	return nil, nil
 }

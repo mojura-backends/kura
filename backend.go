@@ -26,6 +26,11 @@ func (b *Backend) ReadTransaction(fn func(backend.Transaction) error) (err error
 	})
 }
 
+// Compact compacts the underlying kura store.
+func (b *Backend) Compact() (err error) {
+	return b.store.Compact()
+}
+
 // Close closes the underlying kura store.
 func (b *Backend) Close() (err error) {
 	return b.store.Close()

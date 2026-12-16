@@ -3,6 +3,7 @@ package kura
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -512,5 +513,301 @@ func Test_Bucket_Cursor_ClosedTx(t *testing.T) {
 
 	if k, v := cur.Prev(); k != nil || v != nil {
 		t.Fatalf("closed Prev() = (%v, %v), want (nil, nil)", k, v)
+	}
+}
+
+func Test_Bucket_Cursor_ChildBuckets(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	err := be.Transaction(func(tx backend.Transaction) error {
+		rel, createErr := tx.GetOrCreateBucket([]byte("rel"))
+		if createErr != nil {
+			return createErr
+		}
+
+		for _, name := range []string{"b", "aa", "cc"} {
+			child, cErr := rel.GetOrCreateBucket([]byte(name))
+			if cErr != nil {
+				return cErr
+			}
+
+			if putErr := child.Put([]byte("id1"), []byte("1")); putErr != nil {
+				return putErr
+			}
+		}
+
+		// Create a child bucket that only contains a grandchild bucket (no direct keys).
+		nested, nestedErr := rel.GetOrCreateBucket([]byte("nested"))
+		if nestedErr != nil {
+			return nestedErr
+		}
+
+		grandchild, gcErr := nested.GetOrCreateBucket([]byte("leaf"))
+		if gcErr != nil {
+			return gcErr
+		}
+
+		return grandchild.Put([]byte("k"), []byte("v"))
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	collectAll := func(cur backend.Cursor) (keys []string) {
+		for k, v := cur.First(); k != nil; k, v = cur.Next() {
+			if v != nil {
+				t.Fatalf("child bucket cursor value for %q = %q, want nil", k, v)
+			}
+
+			keys = append(keys, string(k))
+		}
+
+		return keys
+	}
+
+	assertKeys := func(label string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s = %v, want %v", label, got, want)
+		}
+
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s[%d] = %q, want %q (full: %v)", label, i, got[i], want[i], got)
+			}
+		}
+	}
+
+	// Verify committed state including nested-only child bucket.
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		cur := tx.GetBucket([]byte("rel")).Cursor()
+		assertKeys("committed forward", collectAll(cur), []string{"aa", "b", "cc", "nested"})
+
+		var rev []string
+		for k, v := cur.Last(); k != nil; k, v = cur.Prev() {
+			if v != nil {
+				t.Fatalf("reverse value for %q = %q, want nil", k, v)
+			}
+
+			rev = append(rev, string(k))
+		}
+
+		assertKeys("committed reverse", rev, []string{"nested", "cc", "b", "aa"})
+
+		if k, v := cur.Seek([]byte("c")); string(k) != "cc" || v != nil {
+			t.Fatalf("Seek(c) = (%q, %v), want (\"cc\", nil)", k, v)
+		}
+
+		if k, v := cur.Next(); string(k) != "nested" || v != nil {
+			t.Fatalf("Next() after Seek(c) = (%q, %v), want (\"nested\", nil)", k, v)
+		}
+
+		if k, v := cur.Prev(); string(k) != "cc" || v != nil {
+			t.Fatalf("Prev() = (%q, %v), want (\"cc\", nil)", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+
+	// Verify pending writes and deletes inside a writable transaction.
+	err = be.Transaction(func(tx backend.Transaction) error {
+		rel := tx.GetBucket([]byte("rel"))
+
+		added, addErr := rel.GetOrCreateBucket([]byte("a"))
+		if addErr != nil {
+			return addErr
+		}
+
+		if putErr := added.Put([]byte("k"), []byte("v")); putErr != nil {
+			return putErr
+		}
+
+		if delErr := rel.DeleteBucket([]byte("b")); delErr != nil {
+			return delErr
+		}
+
+		// Removing the only key in "cc" makes it empty and removes it from child bucket cursor.
+		if delErr := rel.GetBucket([]byte("cc")).Delete([]byte("id1")); delErr != nil {
+			return delErr
+		}
+
+		cur := rel.Cursor()
+		assertKeys("pending tx", collectAll(cur), []string{"a", "aa", "nested"})
+
+		if k, v := cur.Seek([]byte("aa")); string(k) != "aa" || v != nil {
+			t.Fatalf("pending Seek(aa) = (%q, %v), want (\"aa\", nil)", k, v)
+		}
+
+		if k, v := cur.Next(); string(k) != "nested" || v != nil {
+			t.Fatalf("pending Next() = (%q, %v), want (\"nested\", nil)", k, v)
+		}
+
+		if k, v := cur.Prev(); string(k) != "aa" || v != nil {
+			t.Fatalf("pending Prev() = (%q, %v), want (\"aa\", nil)", k, v)
+		}
+
+		// Delete all remaining child buckets and add a direct entry to confirm fallback to key cursor.
+		for _, name := range []string{"a", "aa", "nested"} {
+			if delErr := rel.DeleteBucket([]byte(name)); delErr != nil {
+				return delErr
+			}
+		}
+
+		if putErr := rel.Put([]byte("direct"), []byte("val")); putErr != nil {
+			return putErr
+		}
+
+		k, v := rel.Cursor().First()
+		if string(k) != "direct" || string(v) != "val" {
+			t.Fatalf("fallback First() = (%q, %q), want (\"direct\", \"val\")", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Transaction() error = %v", err)
+	}
+}
+
+func Test_Backend_Compact(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	kbe, ok := be.(*Backend)
+	if !ok {
+		t.Fatalf("backend type = %T, want *Backend", be)
+	}
+
+	for round := range 3 {
+		err := be.Transaction(func(tx backend.Transaction) error {
+			entries, createErr := tx.GetOrCreateBucket([]byte("entries"))
+			if createErr != nil {
+				return createErr
+			}
+
+			for i := range 20 {
+				key := fmt.Sprintf("k%02d", i)
+				val := fmt.Sprintf("r%d-v%02d", round, i)
+				if putErr := entries.Put([]byte(key), []byte(val)); putErr != nil {
+					return putErr
+				}
+			}
+
+			if round == 2 {
+				if delErr := entries.Delete([]byte("k05")); delErr != nil {
+					return delErr
+				}
+			}
+
+			rel, relErr := tx.GetOrCreateBucket([]byte("rel"))
+			if relErr != nil {
+				return relErr
+			}
+
+			child, childErr := rel.GetOrCreateBucket([]byte("child"))
+			if childErr != nil {
+				return childErr
+			}
+
+			return child.Put([]byte("id1"), []byte("1"))
+		})
+		if err != nil {
+			t.Fatalf("Transaction(round=%d) error = %v", round, err)
+		}
+	}
+
+	if err := kbe.Compact(); err != nil {
+		t.Fatalf("Compact() error = %v", err)
+	}
+
+	err := be.ReadTransaction(func(tx backend.Transaction) error {
+		entries := tx.GetBucket([]byte("entries"))
+		if got := entries.Get([]byte("k05")); got != nil {
+			t.Fatalf("Get(k05) after Compact = %q, want nil", got)
+		}
+
+		if got := entries.Get([]byte("k00")); string(got) != "r2-v00" {
+			t.Fatalf("Get(k00) after Compact = %q, want %q", got, "r2-v00")
+		}
+
+		if got := entries.Get([]byte("k19")); string(got) != "r2-v19" {
+			t.Fatalf("Get(k19) after Compact = %q, want %q", got, "r2-v19")
+		}
+
+		relCur := tx.GetBucket([]byte("rel")).Cursor()
+		if k, v := relCur.First(); string(k) != "child" || v != nil {
+			t.Fatalf("rel.Cursor().First() after Compact = (%q, %v), want (\"child\", nil)", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+
+	if err = kbe.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if err = kbe.Compact(); !errors.Is(err, kdb.ErrClosed) {
+		t.Fatalf("Compact() after Close() error = %v, want ErrClosed", err)
+	}
+}
+
+func Benchmark_Bucket_Cursor_Seek_8192(b *testing.B) {
+	const childCount = 8192
+
+	dir := filepath.Join(b.TempDir(), "bench")
+	be, err := New().New(dir)
+	if err != nil {
+		b.Fatalf("New(%q) error = %v", dir, err)
+	}
+
+	b.Cleanup(func() {
+		_ = be.Close()
+	})
+
+	err = be.Transaction(func(tx backend.Transaction) error {
+		rel, createErr := tx.GetOrCreateBucket([]byte("rel"))
+		if createErr != nil {
+			return createErr
+		}
+
+		for i := range childCount {
+			child, cErr := rel.GetOrCreateBucket([]byte(fmt.Sprintf("b%05d", i)))
+			if cErr != nil {
+				return cErr
+			}
+
+			if putErr := child.Put([]byte("id1"), []byte("1")); putErr != nil {
+				return putErr
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		b.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	target := []byte("b04096")
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		rel := tx.GetBucket([]byte("rel"))
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			k, _ := rel.Cursor().Seek(target)
+			if !bytes.Equal(k, target) {
+				b.Fatalf("Seek(%q) = %q, want %q", target, k, target)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		b.Fatalf("ReadTransaction() error = %v", err)
 	}
 }
