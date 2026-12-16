@@ -14,7 +14,12 @@ type Backend struct {
 func (b *Backend) Transaction(fn func(backend.Transaction) error) (err error) {
 	return b.store.Update(func(tx *kdb.Tx) (err error) {
 		t := Transaction{tx: tx}
-		return fn(&t)
+		err = fn(&t)
+		if t.err != nil {
+			return t.err
+		}
+
+		return err
 	})
 }
 
@@ -22,7 +27,12 @@ func (b *Backend) Transaction(fn func(backend.Transaction) error) (err error) {
 func (b *Backend) ReadTransaction(fn func(backend.Transaction) error) (err error) {
 	return b.store.View(func(tx *kdb.Tx) (err error) {
 		t := Transaction{tx: tx}
-		return fn(&t)
+		err = fn(&t)
+		if t.err != nil {
+			return t.err
+		}
+
+		return err
 	})
 }
 

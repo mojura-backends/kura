@@ -884,6 +884,274 @@ func Test_Bucket_Cursor_MixedEntriesAndChildBuckets(t *testing.T) {
 	}
 }
 
+func findStoreFile(t *testing.T, dir, name string) (path string) {
+	t.Helper()
+
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		if !d.IsDir() && d.Name() == name {
+			path = p
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%q) error = %v", dir, err)
+	}
+
+	if path == "" {
+		t.Fatalf("could not find %q under %q", name, dir)
+	}
+
+	return path
+}
+
+func Test_ErrorLatch_CorruptValueLog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "corrupt-vlog")
+	init := NewWithOpts(kdb.Options{
+		VerifyValueChecksum: true,
+		DisableAutoCompact:  true,
+	})
+
+	be, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Write an external value (> inline threshold) so it is stored in values.log.
+	largeVal := bytes.Repeat([]byte("A"), 512)
+	err = be.Transaction(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		if putErr := bkt.Put([]byte("good"), []byte("inline")); putErr != nil {
+			return putErr
+		}
+
+		return bkt.Put([]byte("corrupt"), largeVal)
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	if err = be.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Corrupt values.log header/payload on disk so Kura fails reading "corrupt".
+	vlogPath := findStoreFile(t, dir, "values.log")
+	data, err := os.ReadFile(vlogPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", vlogPath, err)
+	}
+
+	for i := range data {
+		data[i] ^= 0xff
+	}
+
+	if err = os.WriteFile(vlogPath, data, 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error = %v", vlogPath, err)
+	}
+
+	be, err = init.New(dir)
+	if err != nil {
+		t.Fatalf("reopen New() error = %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = be.Close()
+	})
+
+	// 1. ReadTransaction: Bucket.Get latches the corruption error and overrides
+	//    a caller's "not found" sentinel (and nil).
+	sentinelNotFound := errors.New("entry was not found")
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		if val := bkt.Get([]byte("corrupt")); val != nil {
+			t.Fatalf("Get(corrupt) = %q, want nil", val)
+		}
+
+		return sentinelNotFound
+	})
+	if err == nil {
+		t.Fatal("ReadTransaction(Get corrupt) error = nil, want storage error")
+	}
+
+	if errors.Is(err, sentinelNotFound) {
+		t.Fatalf("ReadTransaction(Get corrupt) error = %v, should not match sentinelNotFound", err)
+	}
+
+	// 2. ReadTransaction returning nil still propagates the latched error (e.g. Exists).
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		_ = bkt.Get([]byte("corrupt"))
+		return nil
+	})
+	if err == nil {
+		t.Fatal("ReadTransaction(Exists corrupt) error = nil, want storage error")
+	}
+
+	// 3. Create-if-absent Transaction must abort and NOT overwrite the corrupted record,
+	//    even if the callback ignores Put's error and returns nil.
+	err = be.Transaction(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		if bkt.Get([]byte("corrupt")) == nil {
+			if putErr := bkt.Put([]byte("corrupt"), []byte("overwritten")); putErr == nil {
+				t.Fatal("Put() after latched read error = nil, want latched error")
+			}
+
+			if delErr := bkt.Delete([]byte("good")); delErr == nil {
+				t.Fatal("Delete() after latched read error = nil, want latched error")
+			}
+
+			if _, subErr := bkt.GetOrCreateBucket([]byte("sub")); subErr == nil {
+				t.Fatal("bkt.GetOrCreateBucket() after latched read error = nil, want latched error")
+			}
+
+			if delBktErr := bkt.DeleteBucket([]byte("sub")); delBktErr == nil {
+				t.Fatal("bkt.DeleteBucket() after latched read error = nil, want latched error")
+			}
+
+			if _, topErr := tx.GetOrCreateBucket([]byte("other")); topErr == nil {
+				t.Fatal("tx.GetOrCreateBucket() after latched read error = nil, want latched error")
+			}
+
+			if topDelErr := tx.DeleteBucket([]byte("entries")); topDelErr == nil {
+				t.Fatal("tx.DeleteBucket() after latched read error = nil, want latched error")
+			}
+		}
+
+		// Even returning nil must abort the write transaction.
+		return nil
+	})
+	if err == nil {
+		t.Fatal("create-if-absent Transaction() error = nil, want storage error")
+	}
+
+	// Confirm "corrupt" was NOT overwritten (reading it still fails, not "overwritten").
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		if val := bkt.Get([]byte("corrupt")); val != nil {
+			t.Fatalf("corrupt key was overwritten with %q", val)
+		}
+
+		return nil
+	})
+	if err == nil {
+		t.Fatal("ReadTransaction after aborted write error = nil, want storage error")
+	}
+
+	// 4. Cursor iteration over the corrupted entry latches c.Err() across all ops.
+	for _, op := range []string{"First", "Seek", "Next", "Last", "Prev"} {
+		t.Run("entryCursor_"+op, func(t *testing.T) {
+			curErr := be.ReadTransaction(func(tx backend.Transaction) error {
+				cur := tx.GetBucket([]byte("entries")).Cursor()
+				switch op {
+				case "First":
+					cur.First()
+				case "Seek":
+					cur.Seek([]byte("corrupt"))
+				case "Next":
+					// Starts at "corrupt" (lexicographically before "good").
+					cur.Next()
+				case "Last":
+					// "good" is valid; stepping Prev hits "corrupt".
+					k, _ := cur.Last()
+					if string(k) != "good" {
+						t.Fatalf("Last() = %q, want \"good\"", k)
+					}
+
+					cur.Prev()
+				case "Prev":
+					k, _ := cur.Seek([]byte("good"))
+					if string(k) != "good" {
+						t.Fatalf("Seek(good) = %q, want \"good\"", k)
+					}
+
+					cur.Prev()
+				}
+
+				return nil
+			})
+			if curErr == nil {
+				t.Fatalf("ReadTransaction(entryCursor %s) error = nil, want storage error", op)
+			}
+		})
+	}
+
+	// 5. Missing key (ErrNotFound) must NOT latch an error.
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		if val := bkt.Get([]byte("missing")); val != nil {
+			t.Fatalf("Get(missing) = %q, want nil", val)
+		}
+
+		if val := bkt.Get([]byte("good")); string(val) != "inline" {
+			t.Fatalf("Get(good) = %q, want \"inline\"", val)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction(missing + good) error = %v, want nil", err)
+	}
+}
+
+func Test_ErrorLatch_NilTransactionGuards(t *testing.T) {
+	var tx *Transaction
+	tx.recordErr(errors.New("ignored"))
+	if err := tx.latchedErr(); err != nil {
+		t.Fatalf("nil Transaction.latchedErr() = %v, want nil", err)
+	}
+}
+
+func Test_BucketCursor_ClosedTxLatchesErr(t *testing.T) {
+	be, _ := openTestBackend(t)
+
+	err := be.Transaction(func(tx backend.Transaction) error {
+		rel, cErr := tx.GetOrCreateBucket([]byte("rel"))
+		if cErr != nil {
+			return cErr
+		}
+
+		child, subErr := rel.GetOrCreateBucket([]byte("c1"))
+		if subErr != nil {
+			return subErr
+		}
+
+		return child.Put([]byte("k"), []byte("v"))
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	var cur backend.Cursor
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		cur = tx.GetBucket([]byte("rel")).Cursor()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+
+	if k, v := cur.First(); k != nil || v != nil {
+		t.Fatalf("closed bucketCursor.First() = (%v, %v), want (nil, nil)", k, v)
+	}
+
+	if k, v := cur.Last(); k != nil || v != nil {
+		t.Fatalf("closed bucketCursor.Last() = (%v, %v), want (nil, nil)", k, v)
+	}
+}
+
 func Benchmark_Bucket_Cursor_Seek_8192(b *testing.B) {
 	const childCount = 8192
 
