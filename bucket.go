@@ -122,11 +122,9 @@ func (b *Bucket) ForEach(fn func(key, value []byte) error) (err error) {
 // bucket.
 func (b *Bucket) Read(key []byte, fn func(io.ReadSeeker) error) (err error) {
 	if fn == nil {
-		if err = b.b.Read(key, nil); errors.Is(err, kdb.ErrNotFound) {
-			return errNotFound
+		fn = func(io.ReadSeeker) error {
+			return nil
 		}
-
-		return err
 	}
 
 	var (

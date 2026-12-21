@@ -1817,6 +1817,10 @@ func Test_Bucket_ReadWrite(t *testing.T) {
 			t.Fatalf("Bucket.Read(missing, nil) error = %v, want both ErrNotFound and os.ErrNotExist", nilFnMissingErr)
 		}
 
+		if nilFnHitErr := entries.Read([]byte("inline"), nil); nilFnHitErr != nil {
+			t.Fatalf("Bucket.Read(inline, nil) error = %v, want nil", nilFnHitErr)
+		}
+
 		fnErr := entries.Read([]byte("inline"), func(io.ReadSeeker) error {
 			return callerErr
 		})
