@@ -1,6 +1,8 @@
 package kura
 
 import (
+	"io"
+
 	"github.com/mojura/backend"
 	kdb "github.com/mojura/kura"
 )
@@ -62,6 +64,17 @@ func (b *Backend) BulkReplaceWithOptions(opts kdb.BulkOptions, fn func(backend.T
 
 		return err
 	})
+}
+
+// Read invokes fn with a scoped io.ReadSeeker over the value for key in the
+// root keyspace.
+func (b *Backend) Read(key []byte, fn func(io.ReadSeeker) error) (err error) {
+	return b.store.Read(key, fn)
+}
+
+// Write streams a value directly into the root keyspace under key.
+func (b *Backend) Write(key []byte, fn func(io.Writer) error) (err error) {
+	return b.store.Write(key, fn)
 }
 
 // Close closes the underlying kura store.

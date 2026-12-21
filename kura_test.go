@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1621,6 +1622,359 @@ func Test_Backend_BulkReplace_Closed(t *testing.T) {
 	})
 	if !errors.Is(err, kdb.ErrClosed) {
 		t.Fatalf("BulkReplaceWithOptions() on closed backend error = %v, want %v", err, kdb.ErrClosed)
+	}
+}
+
+func Test_Backend_ReadWrite(t *testing.T) {
+	be, _ := openTestBackend(t, kdb.Options{VerifyValueChecksum: true})
+	kb := be.(*Backend)
+
+	inlineVal := []byte("inline-stream-val")
+	externalVal := bytes.Repeat([]byte("S"), 1024)
+
+	if err := kb.Write([]byte("inline"), func(w io.Writer) error {
+		_, err := w.Write(inlineVal)
+		return err
+	}); err != nil {
+		t.Fatalf("Backend.Write(inline) error = %v", err)
+	}
+
+	if err := kb.Write([]byte("external"), func(w io.Writer) error {
+		_, err := w.Write(externalVal)
+		return err
+	}); err != nil {
+		t.Fatalf("Backend.Write(external) error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want []byte
+	}{
+		{name: "inline", key: []byte("inline"), want: inlineVal},
+		{name: "external", key: []byte("external"), want: externalVal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := kb.Read(tc.key, func(r io.ReadSeeker) error {
+				got, readErr := io.ReadAll(r)
+				if readErr != nil {
+					return readErr
+				}
+
+				if !bytes.Equal(got, tc.want) {
+					t.Fatalf("Backend.Read(%q) = %d bytes, want %d bytes", tc.key, len(got), len(tc.want))
+				}
+
+				if _, seekErr := r.Seek(0, io.SeekStart); seekErr != nil {
+					return seekErr
+				}
+
+				gotAgain, readErr := io.ReadAll(r)
+				if readErr != nil {
+					return readErr
+				}
+
+				if !bytes.Equal(gotAgain, tc.want) {
+					t.Fatalf("Backend.Read(%q) after Seek = %d bytes, want %d bytes", tc.key, len(gotAgain), len(tc.want))
+				}
+
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("Backend.Read(%q) error = %v", tc.key, err)
+			}
+		})
+	}
+
+	if err := kb.Read([]byte("missing"), func(io.ReadSeeker) error {
+		t.Fatal("Backend.Read(missing) invoked callback")
+		return nil
+	}); !errors.Is(err, kdb.ErrNotFound) {
+		t.Fatalf("Backend.Read(missing) error = %v, want %v", err, kdb.ErrNotFound)
+	}
+
+	if err := kb.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if err := kb.Read([]byte("inline"), func(io.ReadSeeker) error {
+		return nil
+	}); !errors.Is(err, kdb.ErrClosed) {
+		t.Fatalf("Backend.Read() after Close() error = %v, want %v", err, kdb.ErrClosed)
+	}
+
+	if err := kb.Write([]byte("inline"), func(w io.Writer) error {
+		_, err := w.Write(inlineVal)
+		return err
+	}); !errors.Is(err, kdb.ErrClosed) {
+		t.Fatalf("Backend.Write() after Close() error = %v, want %v", err, kdb.ErrClosed)
+	}
+}
+
+func Test_Bucket_ReadWrite(t *testing.T) {
+	be, _ := openTestBackend(t, kdb.Options{VerifyValueChecksum: true})
+
+	inlineVal := []byte("bucket-inline-val")
+	externalVal := bytes.Repeat([]byte("B"), 1024)
+	nestedVal := bytes.Repeat([]byte("N"), 768)
+
+	readAll := func(t *testing.T, bkt *Bucket, key []byte) (got []byte) {
+		t.Helper()
+
+		err := bkt.Read(key, func(r io.ReadSeeker) error {
+			var readErr error
+			got, readErr = io.ReadAll(r)
+			return readErr
+		})
+		if err != nil {
+			t.Fatalf("Bucket.Read(%q) error = %v", key, err)
+		}
+
+		return got
+	}
+
+	// Write inline, external, and nested values and verify read-your-own-writes in the same Transaction.
+	err := be.Transaction(func(tx backend.Transaction) error {
+		rawEntries, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		entries := rawEntries.(*Bucket)
+		if wErr := entries.Write([]byte("inline"), func(w io.Writer) error {
+			_, err := w.Write(inlineVal)
+			return err
+		}); wErr != nil {
+			return wErr
+		}
+
+		if wErr := entries.Write([]byte("external"), func(w io.Writer) error {
+			_, err := w.Write(externalVal)
+			return err
+		}); wErr != nil {
+			return wErr
+		}
+
+		if got := readAll(t, entries, []byte("inline")); !bytes.Equal(got, inlineVal) {
+			t.Fatalf("RYOW inline = %q, want %q", got, inlineVal)
+		}
+
+		if got := readAll(t, entries, []byte("external")); !bytes.Equal(got, externalVal) {
+			t.Fatalf("RYOW external len = %d, want %d", len(got), len(externalVal))
+		}
+
+		rawNested, nErr := entries.GetOrCreateBucket([]byte("nested"))
+		if nErr != nil {
+			return nErr
+		}
+
+		nested := rawNested.(*Bucket)
+		if wErr := nested.Write([]byte("deep"), func(w io.Writer) error {
+			_, err := w.Write(nestedVal)
+			return err
+		}); wErr != nil {
+			return wErr
+		}
+
+		if got := readAll(t, nested, []byte("deep")); !bytes.Equal(got, nestedVal) {
+			t.Fatalf("RYOW nested len = %d, want %d", len(got), len(nestedVal))
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Transaction() error = %v", err)
+	}
+
+	// Verify committed reads, missing key error mapping, nil callback on missing key,
+	// caller callback errors not latching, and ReadTransaction write rejection.
+	callerErr := errors.New("caller callback error")
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		entries := tx.GetBucket([]byte("entries")).(*Bucket)
+		if got := readAll(t, entries, []byte("inline")); !bytes.Equal(got, inlineVal) {
+			t.Fatalf("committed inline = %q, want %q", got, inlineVal)
+		}
+
+		if got := readAll(t, entries, []byte("external")); !bytes.Equal(got, externalVal) {
+			t.Fatalf("committed external len = %d, want %d", len(got), len(externalVal))
+		}
+
+		nested := entries.GetBucket([]byte("nested")).(*Bucket)
+		if got := readAll(t, nested, []byte("deep")); !bytes.Equal(got, nestedVal) {
+			t.Fatalf("committed nested len = %d, want %d", len(got), len(nestedVal))
+		}
+
+		missingErr := entries.Read([]byte("missing"), func(io.ReadSeeker) error {
+			t.Fatal("Bucket.Read(missing) invoked callback")
+			return nil
+		})
+		if !errors.Is(missingErr, kdb.ErrNotFound) || !errors.Is(missingErr, os.ErrNotExist) {
+			t.Fatalf("Bucket.Read(missing) error = %v, want both ErrNotFound and os.ErrNotExist", missingErr)
+		}
+
+		nilFnMissingErr := entries.Read([]byte("missing"), nil)
+		if !errors.Is(nilFnMissingErr, kdb.ErrNotFound) || !errors.Is(nilFnMissingErr, os.ErrNotExist) {
+			t.Fatalf("Bucket.Read(missing, nil) error = %v, want both ErrNotFound and os.ErrNotExist", nilFnMissingErr)
+		}
+
+		fnErr := entries.Read([]byte("inline"), func(io.ReadSeeker) error {
+			return callerErr
+		})
+		if !errors.Is(fnErr, callerErr) {
+			t.Fatalf("Bucket.Read(callerErr) error = %v, want %v", fnErr, callerErr)
+		}
+
+		writeErr := entries.Write([]byte("ro"), func(w io.Writer) error {
+			_, err := w.Write([]byte("nope"))
+			return err
+		})
+		if !errors.Is(writeErr, kdb.ErrTxNotWritable) {
+			t.Fatalf("ReadTransaction Bucket.Write() error = %v, want %v", writeErr, kdb.ErrTxNotWritable)
+		}
+
+		// Returning nil must succeed: neither missing key nor caller callback error should have latched.
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v, want nil", err)
+	}
+}
+
+func Test_Bucket_ReadWrite_CorruptValueLogLatch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "corrupt-stream-vlog")
+	init := NewWithOpts(kdb.Options{
+		VerifyValueChecksum: true,
+		DisableAutoCompact:  true,
+	})
+
+	be, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	largeVal := bytes.Repeat([]byte("C"), 512)
+	err = be.Transaction(func(tx backend.Transaction) error {
+		rawBkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		bkt := rawBkt.(*Bucket)
+		return bkt.Write([]byte("corrupt"), func(w io.Writer) error {
+			_, err := w.Write(largeVal)
+			return err
+		})
+	})
+	if err != nil {
+		t.Fatalf("setup Transaction() error = %v", err)
+	}
+
+	if err = be.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Corrupt values.log on disk so reading "corrupt" fails with a storage error.
+	vlogPath := findStoreFile(t, dir, "values.log")
+	data, err := os.ReadFile(vlogPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", vlogPath, err)
+	}
+
+	for i := range data {
+		data[i] ^= 0xff
+	}
+
+	if err = os.WriteFile(vlogPath, data, 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error = %v", vlogPath, err)
+	}
+
+	be, err = init.New(dir)
+	if err != nil {
+		t.Fatalf("reopen New() error = %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = be.Close()
+	})
+
+	// 1. Bucket.Read on corrupted values.log latches and propagates the storage error
+	//    even when the transaction callback ignores it and returns nil.
+	var directReadErr error
+	err = be.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries")).(*Bucket)
+		directReadErr = bkt.Read([]byte("corrupt"), func(r io.ReadSeeker) error {
+			_, readErr := io.ReadAll(r)
+			return readErr
+		})
+		return nil
+	})
+	if directReadErr == nil {
+		t.Fatal("Bucket.Read(corrupt) error = nil, want storage error")
+	}
+
+	if err == nil {
+		t.Fatal("ReadTransaction(Bucket.Read corrupt) error = nil, want latched storage error")
+	}
+
+	// 2. Bucket.Write fails fast with the latched error after a corrupted read
+	//    and does not overwrite the corrupted entry.
+	err = be.Transaction(func(tx backend.Transaction) error {
+		rawBkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		bkt := rawBkt.(*Bucket)
+		if rErr := bkt.Read([]byte("corrupt"), func(r io.ReadSeeker) error {
+			_, readErr := io.ReadAll(r)
+			return readErr
+		}); rErr == nil {
+			t.Fatal("Bucket.Read(corrupt) in Transaction = nil, want storage error")
+		}
+
+		writeCalled := false
+		wErr := bkt.Write([]byte("corrupt"), func(w io.Writer) error {
+			writeCalled = true
+			_, err := w.Write([]byte("overwritten"))
+			return err
+		})
+		if wErr == nil {
+			t.Fatal("Bucket.Write() after latched read error = nil, want latched error")
+		}
+
+		if writeCalled {
+			t.Fatal("Bucket.Write() invoked callback after latched read error")
+		}
+
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Transaction() after latched Bucket.Read error = nil, want latched storage error")
+	}
+
+	// 3. Bucket.Write also fails fast after a latched Bucket.Get error.
+	err = be.Transaction(func(tx backend.Transaction) error {
+		rawBkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		bkt := rawBkt.(*Bucket)
+		if val := bkt.Get([]byte("corrupt")); val != nil {
+			t.Fatalf("Get(corrupt) = %q, want nil", val)
+		}
+
+		if wErr := bkt.Write([]byte("other"), func(w io.Writer) error {
+			_, err := w.Write([]byte("should-not-write"))
+			return err
+		}); wErr == nil {
+			t.Fatal("Bucket.Write() after latched Get error = nil, want latched error")
+		}
+
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Transaction() after latched Get error = nil, want latched storage error")
 	}
 }
 

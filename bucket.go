@@ -1,9 +1,15 @@
 package kura
 
 import (
+	"errors"
+	"io"
+	"os"
+
 	"github.com/mojura/backend"
 	kdb "github.com/mojura/kura"
 )
+
+var errNotFound = errors.Join(kdb.ErrNotFound, os.ErrNotExist)
 
 // Bucket wraps a kura.TxBucket to implement backend.Bucket.
 type Bucket struct {
@@ -110,4 +116,50 @@ func (b *Bucket) DeleteBucket(key []byte) (err error) {
 // ForEach invokes fn for each direct entry in the bucket in ascending key order.
 func (b *Bucket) ForEach(fn func(key, value []byte) error) (err error) {
 	return b.b.ForEach(fn)
+}
+
+// Read invokes fn with a scoped io.ReadSeeker over the value for key in the
+// bucket.
+func (b *Bucket) Read(key []byte, fn func(io.ReadSeeker) error) (err error) {
+	if fn == nil {
+		if err = b.b.Read(key, nil); errors.Is(err, kdb.ErrNotFound) {
+			return errNotFound
+		}
+
+		return err
+	}
+
+	var (
+		fnErr  error
+		called bool
+	)
+
+	err = b.b.Read(key, func(r io.ReadSeeker) error {
+		called = true
+		fnErr = fn(r)
+		return fnErr
+	})
+	if err != nil {
+		if errors.Is(err, kdb.ErrNotFound) {
+			return errNotFound
+		}
+
+		if !called || fnErr == nil {
+			// Storage/backend error (e.g. value-log corruption, closed tx), not caller's fn error.
+			b.parent.recordErr(err)
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// Write streams a value directly into the bucket under key.
+func (b *Bucket) Write(key []byte, fn func(io.Writer) error) (err error) {
+	if err = b.parent.latchedErr(); err != nil {
+		return err
+	}
+
+	return b.b.Write(key, fn)
 }
