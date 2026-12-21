@@ -41,6 +41,29 @@ func (b *Backend) Compact() (err error) {
 	return b.store.Compact()
 }
 
+// BulkReplace replaces the entire store contents using Kura's external-sorted
+// bottom-up B+tree bulk loader. Only bucket creation and Put are supported
+// inside fn; read/delete/cursor operations fail with ErrBulkWriteOnly.
+func (b *Backend) BulkReplace(fn func(backend.Transaction) error) (err error) {
+	return b.BulkReplaceWithOptions(kdb.BulkOptions{}, fn)
+}
+
+// BulkReplaceWithOptions replaces the entire store contents using Kura's
+// external-sorted bottom-up B+tree bulk loader with the provided options. Only
+// bucket creation and Put are supported inside fn; read/delete/cursor
+// operations fail with ErrBulkWriteOnly.
+func (b *Backend) BulkReplaceWithOptions(opts kdb.BulkOptions, fn func(backend.Transaction) error) (err error) {
+	return b.store.BulkReplaceWithOptions(opts, func(loader *kdb.BulkLoader) (err error) {
+		t := bulkTransaction{loader: loader}
+		err = fn(&t)
+		if t.err != nil {
+			return t.err
+		}
+
+		return err
+	})
+}
+
 // Close closes the underlying kura store.
 func (b *Backend) Close() (err error) {
 	return b.store.Close()
