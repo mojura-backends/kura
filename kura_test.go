@@ -1152,6 +1152,478 @@ func Test_BucketCursor_ClosedTxLatchesErr(t *testing.T) {
 	}
 }
 
+func Test_Backend_BulkReplace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bulk-replace")
+	init := NewWithOpts(kdb.Options{VerifyValueChecksum: true})
+
+	be, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("New(%q) error = %v", dir, err)
+	}
+
+	kb, ok := be.(*Backend)
+	if !ok {
+		t.Fatalf("New(%q) returned %T, want *Backend", dir, be)
+	}
+
+	// Seed existing data that must be replaced.
+	err = kb.Transaction(func(tx backend.Transaction) error {
+		oldBkt, cErr := tx.GetOrCreateBucket([]byte("stale"))
+		if cErr != nil {
+			return cErr
+		}
+
+		return oldBkt.Put([]byte("old_key"), []byte("old_val"))
+	})
+	if err != nil {
+		t.Fatalf("seed Transaction() error = %v", err)
+	}
+
+	extVal := bytes.Repeat([]byte("E"), 1024)
+	err = kb.BulkReplace(func(tx backend.Transaction) error {
+		entries, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		// Write keys out of order with both inline and external values.
+		if putErr := entries.Put([]byte("k2"), extVal); putErr != nil {
+			return putErr
+		}
+
+		if putErr := entries.Put([]byte("k1"), []byte("inline_1")); putErr != nil {
+			return putErr
+		}
+
+		// Exercise GetBucket on both transaction and nested bucket.
+		rel := tx.GetBucket([]byte("rel"))
+		childA, cErr := rel.GetOrCreateBucket([]byte("a"))
+		if cErr != nil {
+			return cErr
+		}
+
+		if putErr := childA.Put([]byte("id1"), []byte("1")); putErr != nil {
+			return putErr
+		}
+
+		childB := rel.GetBucket([]byte("b"))
+		return childB.Put([]byte("id2"), extVal)
+	})
+	if err != nil {
+		t.Fatalf("BulkReplace() error = %v", err)
+	}
+
+	verify := func(t *testing.T, b backend.Backend) {
+		t.Helper()
+
+		readErr := b.ReadTransaction(func(tx backend.Transaction) error {
+			// Stale data must be gone.
+			if got := tx.GetBucket([]byte("stale")).Get([]byte("old_key")); got != nil {
+				t.Fatalf("stale Get(old_key) = %q, want nil", got)
+			}
+
+			entries := tx.GetBucket([]byte("entries"))
+			if got := entries.Get([]byte("k1")); !bytes.Equal(got, []byte("inline_1")) {
+				t.Fatalf("Get(k1) = %q, want %q", got, "inline_1")
+			}
+
+			if got := entries.Get([]byte("k2")); !bytes.Equal(got, extVal) {
+				t.Fatalf("Get(k2) len = %d, want %d", len(got), len(extVal))
+			}
+
+			// Verify entry cursor order.
+			cur := entries.Cursor()
+			k, v := cur.First()
+			if string(k) != "k1" || string(v) != "inline_1" {
+				t.Fatalf("entries Cursor().First() = (%q, %q), want (\"k1\", \"inline_1\")", k, v)
+			}
+
+			k, v = cur.Next()
+			if string(k) != "k2" || !bytes.Equal(v, extVal) {
+				t.Fatalf("entries Cursor().Next() = (%q, len=%d), want (\"k2\", len=%d)", k, len(v), len(extVal))
+			}
+
+			if k, v = cur.Next(); k != nil || v != nil {
+				t.Fatalf("entries Cursor().Next() at end = (%q, %v), want (nil, nil)", k, v)
+			}
+
+			// Verify ForEach order.
+			var seen []string
+			if feErr := entries.ForEach(func(key, _ []byte) error {
+				seen = append(seen, string(key))
+				return nil
+			}); feErr != nil {
+				return feErr
+			}
+
+			if len(seen) != 2 || seen[0] != "k1" || seen[1] != "k2" {
+				t.Fatalf("ForEach keys = %v, want [k1 k2]", seen)
+			}
+
+			// Verify nested bucket cursor and values.
+			rel := tx.GetBucket([]byte("rel"))
+			rcur := rel.Cursor()
+			if rk, rv := rcur.First(); string(rk) != "a" || rv != nil {
+				t.Fatalf("rel Cursor().First() = (%q, %v), want (\"a\", nil)", rk, rv)
+			}
+
+			if rk, rv := rcur.Next(); string(rk) != "b" || rv != nil {
+				t.Fatalf("rel Cursor().Next() = (%q, %v), want (\"b\", nil)", rk, rv)
+			}
+
+			if got := rel.GetBucket([]byte("a")).Get([]byte("id1")); string(got) != "1" {
+				t.Fatalf("rel/a Get(id1) = %q, want \"1\"", got)
+			}
+
+			if got := rel.GetBucket([]byte("b")).Get([]byte("id2")); !bytes.Equal(got, extVal) {
+				t.Fatalf("rel/b Get(id2) len = %d, want %d", len(got), len(extVal))
+			}
+
+			return nil
+		})
+		if readErr != nil {
+			t.Fatalf("ReadTransaction() error = %v", readErr)
+		}
+	}
+
+	verify(t, kb)
+
+	if err = kb.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	reopened, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("reopen New(%q) error = %v", dir, err)
+	}
+
+	t.Cleanup(func() {
+		_ = reopened.Close()
+	})
+
+	verify(t, reopened)
+}
+
+func Test_Backend_BulkReplaceWithOptions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bulk-replace-opts")
+	init := NewWithOpts(kdb.Options{VerifyValueChecksum: true})
+
+	be, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("New(%q) error = %v", dir, err)
+	}
+
+	kb := be.(*Backend)
+
+	const count = 200
+	extVal := bytes.Repeat([]byte("X"), 512)
+
+	// Small sort buffer forces spilling sorted runs to disk.
+	err = kb.BulkReplaceWithOptions(kdb.BulkOptions{SortBufferBytes: 4096}, func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("items"))
+		if cErr != nil {
+			return cErr
+		}
+
+		for i := count - 1; i >= 0; i-- {
+			key := []byte(fmt.Sprintf("item_%04d", i))
+			val := []byte(fmt.Sprintf("val_%04d", i))
+			if i%10 == 0 {
+				val = extVal
+			}
+
+			if putErr := bkt.Put(key, val); putErr != nil {
+				return putErr
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("BulkReplaceWithOptions() error = %v", err)
+	}
+
+	if err = kb.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	reopened, err := init.New(dir)
+	if err != nil {
+		t.Fatalf("reopen New(%q) error = %v", dir, err)
+	}
+
+	t.Cleanup(func() {
+		_ = reopened.Close()
+	})
+
+	err = reopened.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("items"))
+		seen := 0
+		if feErr := bkt.ForEach(func(key, value []byte) error {
+			wantKey := fmt.Sprintf("item_%04d", seen)
+			if string(key) != wantKey {
+				t.Fatalf("ForEach[%d] key = %q, want %q", seen, key, wantKey)
+			}
+
+			if seen%10 == 0 {
+				if !bytes.Equal(value, extVal) {
+					t.Fatalf("ForEach[%d] external value len = %d, want %d", seen, len(value), len(extVal))
+				}
+			} else {
+				wantVal := fmt.Sprintf("val_%04d", seen)
+				if string(value) != wantVal {
+					t.Fatalf("ForEach[%d] value = %q, want %q", seen, value, wantVal)
+				}
+			}
+
+			seen++
+			return nil
+		}); feErr != nil {
+			return feErr
+		}
+
+		if seen != count {
+			t.Fatalf("ForEach count = %d, want %d", seen, count)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+}
+
+func Test_Backend_BulkReplace_EmptyWipesData(t *testing.T) {
+	be, _ := openTestBackend(t)
+	kb := be.(*Backend)
+
+	err := kb.Transaction(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		return bkt.Put([]byte("k1"), []byte("v1"))
+	})
+	if err != nil {
+		t.Fatalf("seed Transaction() error = %v", err)
+	}
+
+	if err = kb.BulkReplace(func(backend.Transaction) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("empty BulkReplace() error = %v", err)
+	}
+
+	err = kb.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		if got := bkt.Get([]byte("k1")); got != nil {
+			t.Fatalf("Get(k1) after empty BulkReplace = %q, want nil", got)
+		}
+
+		if k, v := bkt.Cursor().First(); k != nil || v != nil {
+			t.Fatalf("Cursor().First() after empty BulkReplace = (%q, %q), want (nil, nil)", k, v)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+}
+
+func Test_Backend_BulkReplace_ErrorPreservesData(t *testing.T) {
+	be, _ := openTestBackend(t)
+	kb := be.(*Backend)
+
+	err := kb.Transaction(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		return bkt.Put([]byte("keep"), []byte("original"))
+	})
+	if err != nil {
+		t.Fatalf("seed Transaction() error = %v", err)
+	}
+
+	sentinel := errors.New("abort bulk load")
+	err = kb.BulkReplace(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		if putErr := bkt.Put([]byte("new"), []byte("uncommitted")); putErr != nil {
+			return putErr
+		}
+
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("BulkReplace() error = %v, want %v", err, sentinel)
+	}
+
+	err = kb.ReadTransaction(func(tx backend.Transaction) error {
+		bkt := tx.GetBucket([]byte("entries"))
+		if got := bkt.Get([]byte("keep")); string(got) != "original" {
+			t.Fatalf("Get(keep) = %q, want \"original\"", got)
+		}
+
+		if got := bkt.Get([]byte("new")); got != nil {
+			t.Fatalf("Get(new) = %q, want nil", got)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+}
+
+func Test_Backend_BulkReplace_UnsupportedOperations(t *testing.T) {
+	be, _ := openTestBackend(t)
+	kb := be.(*Backend)
+
+	err := kb.Transaction(func(tx backend.Transaction) error {
+		bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+		if cErr != nil {
+			return cErr
+		}
+
+		return bkt.Put([]byte("keep"), []byte("original"))
+	})
+	if err != nil {
+		t.Fatalf("seed Transaction() error = %v", err)
+	}
+
+	tests := []struct {
+		name string
+		fn   func(tx backend.Transaction) error
+	}{
+		{
+			name: "tx.DeleteBucket",
+			fn: func(tx backend.Transaction) error {
+				return tx.DeleteBucket([]byte("entries"))
+			},
+		},
+		{
+			name: "bucket.Get_latches_and_aborts",
+			fn: func(tx backend.Transaction) error {
+				bkt, cErr := tx.GetOrCreateBucket([]byte("entries"))
+				if cErr != nil {
+					return cErr
+				}
+
+				if val := bkt.Get([]byte("keep")); val != nil {
+					t.Fatalf("bulk Get() = %q, want nil", val)
+				}
+
+				if putErr := bkt.Put([]byte("k"), []byte("v")); !errors.Is(putErr, ErrBulkWriteOnly) {
+					t.Fatalf("Put() after latched Get = %v, want %v", putErr, ErrBulkWriteOnly)
+				}
+
+				if _, topErr := tx.GetOrCreateBucket([]byte("other")); !errors.Is(topErr, ErrBulkWriteOnly) {
+					t.Fatalf("tx.GetOrCreateBucket() after latched Get = %v, want %v", topErr, ErrBulkWriteOnly)
+				}
+
+				if _, subErr := bkt.GetOrCreateBucket([]byte("sub")); !errors.Is(subErr, ErrBulkWriteOnly) {
+					t.Fatalf("bkt.GetOrCreateBucket() after latched Get = %v, want %v", subErr, ErrBulkWriteOnly)
+				}
+
+				// Returning nil must still abort with latched ErrBulkWriteOnly.
+				return nil
+			},
+		},
+		{
+			name: "bucket.Cursor_latches_and_aborts",
+			fn: func(tx backend.Transaction) error {
+				bkt := tx.GetBucket([]byte("entries"))
+				cur := bkt.Cursor()
+				if k, v := cur.First(); k != nil || v != nil {
+					t.Fatalf("bulk Cursor().First() = (%v, %v), want (nil, nil)", k, v)
+				}
+
+				// Returning nil must still abort with latched ErrBulkWriteOnly.
+				return nil
+			},
+		},
+		{
+			name: "bucket.Delete",
+			fn: func(tx backend.Transaction) error {
+				return tx.GetBucket([]byte("entries")).Delete([]byte("keep"))
+			},
+		},
+		{
+			name: "bucket.DeleteBucket",
+			fn: func(tx backend.Transaction) error {
+				return tx.GetBucket([]byte("entries")).DeleteBucket([]byte("sub"))
+			},
+		},
+		{
+			name: "bucket.ForEach",
+			fn: func(tx backend.Transaction) error {
+				return tx.GetBucket([]byte("entries")).ForEach(func(_, _ []byte) error {
+					return nil
+				})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bulkErr := kb.BulkReplace(tc.fn)
+			if !errors.Is(bulkErr, ErrBulkWriteOnly) {
+				t.Fatalf("BulkReplace(%s) error = %v, want %v", tc.name, bulkErr, ErrBulkWriteOnly)
+			}
+		})
+	}
+
+	// Verify original data was preserved across all aborted BulkReplace calls.
+	err = kb.ReadTransaction(func(tx backend.Transaction) error {
+		if got := tx.GetBucket([]byte("entries")).Get([]byte("keep")); string(got) != "original" {
+			t.Fatalf("Get(keep) = %q, want \"original\"", got)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTransaction() error = %v", err)
+	}
+}
+
+func Test_BulkTransaction_NilGuards(t *testing.T) {
+	var tx *bulkTransaction
+	tx.recordErr(ErrBulkWriteOnly)
+	if err := tx.latchedErr(); err != nil {
+		t.Fatalf("nil bulkTransaction.latchedErr() = %v, want nil", err)
+	}
+}
+
+func Test_Backend_BulkReplace_Closed(t *testing.T) {
+	be, _ := openTestBackend(t)
+	kb := be.(*Backend)
+
+	if err := kb.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	err := kb.BulkReplace(func(backend.Transaction) error {
+		return nil
+	})
+	if !errors.Is(err, kdb.ErrClosed) {
+		t.Fatalf("BulkReplace() on closed backend error = %v, want %v", err, kdb.ErrClosed)
+	}
+
+	err = kb.BulkReplaceWithOptions(kdb.BulkOptions{SortBufferBytes: 4096}, func(backend.Transaction) error {
+		return nil
+	})
+	if !errors.Is(err, kdb.ErrClosed) {
+		t.Fatalf("BulkReplaceWithOptions() on closed backend error = %v, want %v", err, kdb.ErrClosed)
+	}
+}
+
 func Benchmark_Bucket_Cursor_Seek_8192(b *testing.B) {
 	const childCount = 8192
 
